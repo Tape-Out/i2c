@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "project_id": "proj_syn",
+  "name": "syn",
+  "design_name": "i2c",
+  "description": "",
+  "root_path": "/tmp/syn",
+  "created_at": "2026-12-06T10:15:44.668103+00:00",
+  "updated_at": "2026-12-06T10:15:44.668103+00:00",
+  "base_design": {
+    "pdk": "ics55",
+    "pdk_root": "/home/runner/.local/share/ecc/pdks/icsprout55/v1.10.102",
+    "top_module": "mkI2cBare_4",
+    "clock": "clk",
+    "rtl_list": [
+      "rtl/files.f"
+    ],
+    "parameters": {
+      "design": "i2c",
+      "top_module": "mkI2cBare_4",
+      "clock": "clk",
+      "frequency_max": 100.0,
+      "die_area_mode": "utilitization_margin"
+    }
+  },
+  "objectives": {
+    "primary": "timing",
+    "directions": {
+      "wns": "maximize",
+      "tns": "maximize",
+      "area": "minimize",
+      "drc_count": "minimize",
+      "lvs_count": "minimize",
+      "power": "minimize"
+    }
+  },
+  "workspaces": [
+    {
+      "workspace_id": "default",
+      "name": "i2c",
+      "workspace_path": "/tmp/syn/default",
+      "source_workspace_id": null,
+      "branch_from": null,
+      "start_step": "Synth",
+      "end_step": "Synth",
+      "status": "success",
+      "created_at": "2026-12-06T10:15:44.668103+00:00",
+      "updated_at": "2026-12-06T10:16:02.606710+00:00",
+      "parameter_patch": {},
+      "metrics_summary": {},
+      "step_metrics": {}
+    }
+  ],
+  "mpc": null,
+  "best_workspace": null,
+  "qor_baseline": {
+    "workspace_id": "default",
+    "reason": "Default project QoR baseline"
+  }
+}
