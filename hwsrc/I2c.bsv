@@ -5,9 +5,16 @@ import ConfigReg::*;
 import RegIf::*;
 import I2cRegs::*;
 
+function Reg#(t) roReg(t init) = interface Reg;
+  method t _read = init;
+  method Action _write(t _) = noAction;
+endinterface;
+
 // 本包不认识任何总线：对外只给中立的 RegIf，接哪种总线由 wrap 或装配决定。
 typedef struct {
   Bool slave;
+  Bool timeout;
+  Bool dmaReq;
 } I2cCfg;
 
 // I2C 是开漏线：只往下拉，放手就让上拉电阻把线拉高。所以对外给的是
@@ -21,9 +28,15 @@ interface I2cPins;
   method Action sda_in((* port = "sda_i" *) Bit#(1) v);
 endinterface
 
+interface I2cDmaPins;
+  (* always_ready, result = "dma_tx_req" *) method Bit#(1) tx_req;
+  (* always_ready, result = "dma_rx_req" *) method Bit#(1) rx_req;
+endinterface
+
 interface I2cIfc#(numeric type aw, numeric type dw, numeric type fifoDepth);
   interface RegIf#(aw, dw) regs;
   interface I2cPins        pins;
+  interface I2cDmaPins     dma;
   (* always_ready *) method Bool irq;
 endinterface
 
@@ -46,10 +59,10 @@ endfunction
 
 module mkI2c#(I2cCfg cfg)(I2cIfc#(aw, dw, fifoDepth))
     provisos (Mul#(TDiv#(dw, 8), 8, dw), Add#(_a, 8, aw), Add#(_b, 16, dw),
-              Add#(_c, 1, dw), Add#(_d, 8, dw), Add#(_e, 7, dw));
+              Add#(_c, 1, dw), Add#(_d, 8, dw), Add#(_e, 7, dw), Add#(_f, 32, dw));
 
   I2cRegsIfc#(aw, dw, fifoDepth) r <- mkI2cRegs(
-      I2cRegsCfg { slave: cfg.slave });
+      I2cRegsCfg { slave: cfg.slave, timeout: cfg.timeout });
 
   // 寄存器图说的是「写即压入、读即弹出」，那就得真有队列。原来 txdata 被
   // 直接读、rxdata 直接publish 移位寄存器，fifoDepth 这个参数从 1 到 8
@@ -96,6 +109,56 @@ module mkI2c#(I2cCfg cfg)(I2cIfc#(aw, dw, fifoDepth))
   Reg#(Bool) cmdDly  <- mkReg(False);
   Reg#(Bool) txPend  <- mkReg(False);
 
+  Reg#(Bool) swIrq   <- mkReg(False);
+  Wire#(Bool) irqSetW <- mkDWire(False);
+  Wire#(Bool) irqClrW <- mkDWire(False);
+
+  rule track_sw_irq;
+    if (irqClrW) swIrq <= False;
+    else if (irqSetW) swIrq <= True;
+  endrule
+
+  Reg#(Bit#(16)) stretchCnt = roReg(0);
+  Reg#(Bool)     timedOut   = roReg(False);
+  Reg#(Bit#(5))  recCnt     = roReg(0);
+  Reg#(Bit#(16)) recDiv     = roReg(0);
+  Reg#(Bool)     recPend[2]     <- mkCReg(2, False);
+  Reg#(Bool)     toutClrPend[2] <- mkCReg(2, False);
+  Wire#(Bool)    recoverW   <- mkDWire(False);
+  Wire#(Bool)    toutClrW   <- mkDWire(False);
+  PulseWire      toutHitPw  <- mkPulseWire;
+
+  if (cfg.timeout) begin
+    stretchCnt <- mkReg(0);
+    timedOut   <- mkReg(False);
+    recCnt     <- mkReg(0);
+    recDiv     <- mkReg(0);
+
+    rule mark_tout;
+      if (recoverW) recPend[1] <= True;
+      if (toutClrW) toutClrPend[1] <= True;
+    endrule
+
+    rule step_tout;
+      if (toutHitPw) timedOut <= True;
+      else if (toutClrPend[0]) begin
+        timedOut <= False;
+        toutClrPend[0] <= False;
+      end
+      if (ph == Idle && recPend[0] && recCnt == 0) begin
+        recCnt <= 18;
+        recDiv <= r.presc;
+        recPend[0] <= False;
+      end else if (recCnt != 0) begin
+        if (recDiv != 0) recDiv <= recDiv - 1;
+        else begin
+          recDiv <= r.presc;
+          recCnt <= recCnt - 1;
+        end
+      end
+    endrule
+  end
+
   // 一个寄存器里所有字段的 swmod 脉冲是同一个信号：它说的是「CMD 被写过」，
   // 不是「这一位被置上了」。位的新值要下一拍才落进寄存器，所以先记下写过，
   // 下一拍再看位。把脉冲当位用的话，任何一次写 CMD 都会走起始那一支，
@@ -140,6 +203,7 @@ module mkI2c#(I2cCfg cfg)(I2cIfc#(aw, dw, fifoDepth))
                && (!needsData || txq.notEmpty)
                && (r.cmd_start == 0 || own || !lineBusy));
     cmdRdy[0] <= False;
+    if (cfg.timeout) stretchCnt <= 0;
     if (!anyCmd) begin
       // 只写了应答位：清标志，别的什么也不做
       if (r.cmd_iack == 1) irqf <= False;
@@ -186,7 +250,19 @@ module mkI2c#(I2cCfg cfg)(I2cIfc#(aw, dw, fifoDepth))
   // 写方向上自己放手、想发 1 的那一位
   Bool sentHigh = ph == Bit0 && !rdDir && sh[7] == 1;
 
+  rule stretch_timeout (cfg.timeout && ph != Idle && r.ctrl_en == 1 && stretched && r.tout_cfg_en == 1);
+    if (stretchCnt >= r.tout_cfg_limit) begin
+      ph         <= Idle;
+      own        <= False;
+      stretchCnt <= 0;
+      toutHitPw.send;
+    end else begin
+      stretchCnt <= stretchCnt + 1;
+    end
+  endrule
+
   rule run (ph != Idle && r.ctrl_en == 1 && !stretched);
+    if (cfg.timeout) stretchCnt <= 0;
     if (div != 0)
       div <= div - 1;
     else begin
@@ -234,23 +310,40 @@ module mkI2c#(I2cCfg cfg)(I2cIfc#(aw, dw, fifoDepth))
 
   // volatile 字段：没有存储，硬件每拍驱动
   rule status;
-    r.status_irqf_in(irqf ? 1 : 0);
+    r.status_irqf_in((irqf || swIrq || (cfg.timeout && timedOut)) ? 1 : 0);
     r.status_tip_in(ph != Idle ? 1 : 0);
     r.status_al_in(al ? 1 : 0);
     r.status_busy_in(lineBusy ? 1 : 0);
     r.status_rxack_in(ackIn);
     r.rxdata_data_in(rxq.notEmpty ? rxq.first : 0);
+    if (cfg.timeout) r.tout_sts_timed_out_in(pack(timedOut));
   endrule
 
-  // 从机模式只多一件事：认自己的地址。输掉仲裁后转成从机（3.1.8 末段）本版不做。
+  Bit#(8) f8 = fromInteger(valueOf(fifoDepth));
+  rule drive_id;
+    r.arch_id_in(32'h0600_0006);
+    r.cap_in({ f8, 21'h0, pack(cfg.dmaReq), pack(cfg.timeout), pack(cfg.slave) });
+    r.version_in(32'h0001_0000);
+  endrule
+
   Bool addressed = cfg.slave && ph == Bit0 && !rdDir
                    && sh[7:1] == truncate(r.saddr);
 
-  interface regs = r.regs;
+  interface RegIf regs;
+    method ActionValue#(RegRsp#(dw)) access(RegReq#(aw, dw) req);
+      if (req.write && req.wstrb[0] == 1) begin
+        Bit#(8) a = truncate(req.addr);
+        if (a == 8'h1C && req.wdata[0] == 1) irqSetW <= True;
+        if (a == 8'h20 && req.wdata[0] == 1) irqClrW <= True;
+        if (cfg.timeout && a == 8'h24 && req.wdata[1] == 1) recoverW <= True;
+        if (cfg.timeout && a == 8'h28 && req.wdata[1] == 1) toutClrW <= True;
+      end
+      let rsp <- r.regs.access(req);
+      return rsp;
+    endmethod
+  endinterface
   interface I2cPins pins;
-    // 总线不归自己时两根线都放开；归自己而空闲时把 SCL 留在低位——原来每传完
-    // 一个字节都回 Idle 把 SCL 放回高位，下一个字节再拉低，从机看到的是多出来的一个时钟
-    method Bit#(1) scl_pull = ((ph == Idle && own) || (ph != Idle && !sclFree)) ? 1 : 0;
+    method Bit#(1) scl_pull = ((ph == Idle && own) || (ph != Idle && !sclFree) || (cfg.timeout && recCnt[0] == 1)) ? 1 : 0;
     method Bit#(1) sda_pull;
       case (ph)
         Idle:  return 0;
@@ -267,7 +360,11 @@ module mkI2c#(I2cCfg cfg)(I2cIfc#(aw, dw, fifoDepth))
     method Action scl_in(Bit#(1) v); sclIn._write(v); endmethod
     method Action sda_in(Bit#(1) v); sdaIn._write(v); endmethod
   endinterface
-  method Bool irq = irqf && r.ctrl_ien == 1;
+  interface I2cDmaPins dma;
+    method Bit#(1) tx_req = pack(cfg.dmaReq && txq.notFull);
+    method Bit#(1) rx_req = pack(cfg.dmaReq && rxq.notEmpty);
+  endinterface
+  method Bool irq = (irqf || swIrq || (cfg.timeout && timedOut)) && r.ctrl_ien == 1;
 endmodule
 
 endpackage

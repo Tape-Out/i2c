@@ -52,3 +52,43 @@ regs:
     feature: slave
     # 只比七位：十位地址（规范 3.1.11）本版不支持，宽十位的字段是假象
     fields: [ { name: val, bits: "6:0", sw: rw, hw: r, reset: 0 } ]
+  - name: irq_set
+    offset: 0x1C
+    desc: software interrupt injection (write 1 to set)
+    fields:
+      - { name: sw, bits: "0:0", sw: w, hw: r, reset: 0 }
+  - name: irq_clr
+    offset: 0x20
+    desc: software interrupt clear (write 1 to clear)
+    fields:
+      - { name: sw, bits: "0:0", sw: w, hw: r, reset: 0 }
+  - name: tout_cfg
+    offset: 0x24
+    desc: SCL stretch timeout and 9-clock bus recovery
+    feature: timeout
+    fields:
+      - { name: en,      bits: "0:0",   sw: rw, hw: r, reset: 0 }
+      - { name: recover, bits: "1:1",   sw: w,  hw: r, reset: 0 }
+      - { name: limit,   bits: "31:16", sw: rw, hw: r, reset: 1000 }
+  - name: tout_sts
+    offset: 0x28
+    desc: timeout status
+    feature: timeout
+    fields:
+      - { name: timed_out, bits: "0:0", sw: r, hw: w, volatile: true }
+      - { name: clr,       bits: "1:1", sw: w, hw: r, reset: 0 }
+  - name: arch_id
+    offset: 0xF4
+    desc: architecture identifier
+    fields:
+      - { name: val, bits: "31:0", sw: r, hw: w, reset: 0 }
+  - name: cap
+    offset: 0xF8
+    desc: hardware capability mask
+    fields:
+      - { name: val, bits: "31:0", sw: r, hw: w, reset: 0 }
+  - name: version
+    offset: 0xFC
+    desc: IP revision identifier
+    fields:
+      - { name: val, bits: "31:0", sw: r, hw: w, reset: 0 }

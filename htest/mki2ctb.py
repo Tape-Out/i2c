@@ -24,6 +24,8 @@ label = cfg.get("label", "")
 k = cfg.get("knobs", {})
 depth = int(k.get("fifoDepth", 4))
 slave = bool(k.get("slave", False))
+timeout_en = bool(k.get("timeout", False))
+dma_req = bool(k.get("dmaReq", False))
 
 TXB = 0xA5      # 发出去的那个字节，故意不对称：循环移位错一位就看得出来
 RXB = 0x3C      # 从机送回来的
@@ -166,7 +168,7 @@ TIMING = f"""
     end
     if (wrong) bad <= True;
     timArm[1] <= False;
-    ph <= Done;
+    ph <= IdArch;
   endrule
 """
 
@@ -192,12 +194,19 @@ typedef enum {{ Setup, Write, WrBusy, WrWait, WrCheck,
                Read, RdBusy, RdWait, RdCheck, Stop_, StWait,
                Iack, IackCheck, Count, BusA, BusW, BusB, BusC, BusD, BusE, BusF, BusG, BusH,
                ArbA, ArbB, ArbC, ArbD, ArbE, ArbF, ArbG, ArbH, ArbI, ArbJ, ArbK,
-               TimR, TimA, TimW1, TimA2, TimW2, TimC, TimW3, TimD, TimW4, TimE, TimW5, TimChk, Done }}
+               TimR, TimA, TimW1, TimA2, TimW2, TimC, TimW3, TimD, TimW4, TimE, TimW5, TimChk,
+               IdArch, IdCap, IdVer,
+               IrqPrep, IrqSet, IrqSetChk, IrqClr, IrqClrChk,
+               ToutCfg, ToutStall, ToutChk, ToutClr, RecTrig, RecChk,
+               Done }}
   Phase deriving (Bits, Eq);
 
 (* synthesize *)
 module mkI2c{label}Tb(Empty);
-  I2cIfc#(8, 32, {depth}) d <- mkI2c(I2cCfg {{ slave: {"True" if slave else "False"} }});
+  I2cIfc#(8, 32, {depth}) d <- mkI2c(I2cCfg {{
+      slave: {"True" if slave else "False"},
+      timeout: {"True" if timeout_en else "False"},
+      dmaReq: {"True" if dma_req else "False"} }});
 
   Reg#(Phase)    ph  <- mkReg(Setup);
   Reg#(Bit#(16)) s   <- mkReg(0);
@@ -225,6 +234,7 @@ module mkI2c{label}Tb(Empty);
   // 从机按住 SCL 不放：验主机认不认时钟延展
   Reg#(Bit#(4))  holdN   <- mkReg(6);
   Reg#(Bool)     holding <- mkReg(False);
+  Reg#(Bool)     forceSclLow[2] <- mkCReg(2, False);
   // 从机的输出要打一拍、只在 SCL 低的时候换：它的依据（数过的沿数）是在
   // 上升沿更新的，直接拿来驱动就等于在高电平期间动 SDA，那正是起始/停止的
   // 定义，判据会把它数进去。
@@ -281,7 +291,7 @@ module mkI2c{label}Tb(Empty);
                 && holdN != 0 && (mLow || holding);
     if (hold) begin holding <= True; holdN <= holdN - 1; end
     else if (holding) holding <= False;
-    Bit#(1) scl = (mLow || hold) ? 0 : 1;
+    Bit#(1) scl = (mLow || hold || forceSclLow[0]) ? 0 : 1;
     if (scl == 0) sPull <= sp;      // 只在低电平期间换
     d.pins.sda_in(sda);
     d.pins.scl_in(scl);
@@ -520,6 +530,125 @@ module mkI2c{label}Tb(Empty);
   endrule
 {MULTI}
 {TIMING}
+  rule idArch (ph == IdArch);
+    let x <- d.regs.access(RegReq {{ addr: 8'hF4, write: False, wdata: 0, wstrb: 4'hF }});
+    if (x.rdata != 32'h0600_0006) begin
+      $display("FAIL arch_id=%08h, want 06000006", x.rdata);
+      bad <= True;
+    end
+    ph <= IdCap;
+  endrule
+
+  rule idCap (ph == IdCap);
+    let x <- d.regs.access(RegReq {{ addr: 8'hF8, write: False, wdata: 0, wstrb: 4'hF }});
+    Bit#(8) f8 = fromInteger({depth});
+    Bit#(32) wantCap = {{ f8, 21'h0,
+      1'b{"1" if dma_req else "0"}, 1'b{"1" if timeout_en else "0"}, 1'b{"1" if slave else "0"} }};
+    if (x.rdata != wantCap) begin
+      $display("FAIL cap=%08h, want %08h", x.rdata, wantCap);
+      bad <= True;
+    end
+    ph <= IdVer;
+  endrule
+
+  rule idVer (ph == IdVer);
+    let x <- d.regs.access(RegReq {{ addr: 8'hFC, write: False, wdata: 0, wstrb: 4'hF }});
+    if (x.rdata != 32'h0001_0000) begin
+      $display("FAIL version=%08h, want 00010000", x.rdata);
+      bad <= True;
+    end
+    ph <= IrqPrep;
+    s  <= 0;
+  endrule
+
+  rule irqPrep (ph == IrqPrep);
+    if (s == 0) wr(rCMD, 32'h01); // iack: clear hardware irqf from TimE
+    if (s > 5) begin ph <= IrqSet; s <= 0; end
+    else s <= s + 1;
+  endrule
+
+  rule irqSet (ph == IrqSet);
+    wr(8'h1C, 32'h1);
+    ph <= IrqSetChk;
+  endrule
+
+  rule irqSetChk (ph == IrqSetChk);
+    if (!d.irq) begin
+      $display("FAIL irq_set did not assert irq");
+      bad <= True;
+    end
+    ph <= IrqClr;
+  endrule
+
+  rule irqClr (ph == IrqClr);
+    wr(8'h20, 32'h1);
+    ph <= IrqClrChk;
+  endrule
+
+  rule irqClrChk (ph == IrqClrChk);
+    if (d.irq) begin
+      $display("FAIL irq_clr did not deassert irq");
+      bad <= True;
+    end
+    ph <= {"ToutCfg" if timeout_en else "Done"};
+    s  <= 0;
+  endrule
+
+  rule toutCfg (ph == ToutCfg);
+    case (s)
+      0: wr(rPRESC, 0);
+      1: wr(8'h24, (32'd20 << 16) | 32'h1); // en=1, limit=20
+      2: begin forceSclLow[1] <= True; wr(rTXD, 32'h5A); end
+      3: wr(rCMD, 32'h80);
+      default: ph <= ToutStall;
+    endcase
+    if (s < 4) s <= s + 1; else s <= 0;
+  endrule
+
+  rule toutStall (ph == ToutStall);
+    if (s > 80) begin ph <= ToutChk; s <= 0; end
+    else s <= s + 1;
+  endrule
+
+  rule toutChk (ph == ToutChk);
+    let x <- d.regs.access(RegReq {{ addr: 8'h28, write: False, wdata: 0, wstrb: 4'hF }});
+    Bool wt = False;
+    if (x.rdata[0] != 1) begin
+      $display("FAIL scl stretch timeout did not set timed_out");
+      wt = True;
+    end
+    if (!d.irq) begin
+      $display("FAIL stretch timeout did not assert irq");
+      wt = True;
+    end
+    if (wt) bad <= True;
+    forceSclLow[1] <= False;
+    ph <= ToutClr;
+  endrule
+
+  rule toutClr (ph == ToutClr);
+    wr(8'h28, 32'h2); // clr=1
+    ph <= RecTrig;
+  endrule
+
+  rule recTrig (ph == RecTrig);
+    wr(8'h24, 32'h3); // en=1, recover=1
+    pulled[1] <= False;
+    ph <= RecChk;
+    s  <= 0;
+  endrule
+
+  rule recChk (ph == RecChk);
+    if (s < 40) s <= s + 1;
+    else begin
+      if (!pulled[1]) begin
+        $display("FAIL 9-clock bus recovery did not toggle scl_pull");
+        bad <= True;
+      end
+      ph <= Done;
+    end
+  endrule
+
   rule fin (ph == Done);
     Bool wrong = bad;
     if (wrong) $display("FAILED");

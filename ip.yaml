@@ -1,12 +1,12 @@
 name: i2c
 version: 0.1.0
-spec: '0.1'
+spec: '0.3'
 kind: ip
 lang: bsv
 identity:
   slug: i2c-tapeout-bsv
   display_name: I2C controller
-  summary: I2C master and slave, seven and ten bit addressing.
+  summary: I2C master and slave with stretch timeout, 9-clock bus recovery and DMA support.
   category: peripheral
   subcategories:
   - i2c
@@ -34,19 +34,27 @@ features:
   slave:
     type: bool
     default: false
-    area:
-      points:
-        '1': 151.76
-        '2': -36.12
-        '4': 48.44
-        '8': 82.32
-      per: fifoDepth
+  timeout:
+    type: bool
+    default: false
+  dmaReq:
+    type: bool
+    default: false
 test:
   unused:
   - cmd_ack_wr
   - cmd_wr_wr
   - cmd_rd_wr
   - cmd_stop_wr
+  - irq_set_sw
+  - irq_clr_sw
+  - tout_cfg_recover
+  - tout_sts_clr
+  extra:
+  - fifoDepth: 4
+    slave: true
+    timeout: true
+    dmaReq: true
 emit:
 - kind: bsv
   package: I2c
@@ -57,64 +65,12 @@ emit:
   pins:
   - name: pins
     type: I2cPins
+  - name: dma
+    type: I2cDmaPins
+    when:
+      dmaReq: true
 - kind: verilog-flat
   bus: apb4
 deps:
   hwcore: ^0.1
   amba: ^0.1
-area:
-  base:
-    points:
-      '1': 1340.92
-      '2': 1661.8
-      '4': 2194.36
-      '8': 3008.6
-    per: fifoDepth
-  margin: 0.0227
-  model: points-additive
-  error:
-    bound: 0.033
-    sign: over
-    note: parameter curves stored as measured points, features added on top, 
-      then lifted by 0.0227 so that no untested combination predicts under; the 
-      worst came in 1.77 percent under before the lift
-  measured:
-  - at:
-      fifoDepth: 1
-      slave: false
-    um2: 1340.92
-  - at:
-      fifoDepth: 2
-      slave: false
-    um2: 1661.8
-  - at:
-      fifoDepth: 4
-      slave: false
-    um2: 2194.36
-  - at:
-      fifoDepth: 8
-      slave: false
-    um2: 3008.6
-  - at:
-      fifoDepth: 1
-      slave: true
-    um2: 1492.68
-  - at:
-      fifoDepth: 2
-      slave: true
-    um2: 1625.68
-  - at:
-      fifoDepth: 4
-      slave: true
-    um2: 2242.8
-  - at:
-      fifoDepth: 8
-      slave: true
-    um2: 3090.92
-  corner:
-    tool: ecc
-    pdk: ics55
-    freq_mhz: 100
-    measured: '2026-09-15'
-    toolchain: bsc 2026.01 · yosys 0.68+195 · ecc 0.1.0a11
-    gen_digest: sha256:007657d151263fe6
